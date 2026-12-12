@@ -309,6 +309,9 @@ class KlipperVirtualSDPlugin(
     def _install_job_alias(self):
         fm = self._file_manager
         printer = self._printer
+        if not hasattr(fm, "create_job") or not hasattr(printer, "set_job"):
+            self._logger.info("Legacy OctoPrint: using SD select_file adapter")
+            return
         if not hasattr(fm, "_klippervirtualsd_original_create_job"):
             original_create = fm.create_job
             fm._klippervirtualsd_original_create_job = original_create
@@ -394,9 +397,12 @@ class KlipperVirtualSDPlugin(
 
         # Write within the original folder, which is already shared with
         # Klipper's virtual_sdcard. ASCII basename avoids serial encoding.
+        # Stage at the uploads root, never inside a Unicode-named subfolder.
+        # The *entire* path sent through serial M23 must be ASCII-safe.
+        uploads_root = self._file_manager.path_on_disk("local", "")
         fd, target = tempfile.mkstemp(
             prefix=".klippervirtualsd-", suffix=".gcode",
-            dir=os.path.dirname(source),
+            dir=uploads_root,
         )
         try:
             with os.fdopen(fd, "wb") as dst, open(source, "rb") as src:
@@ -413,9 +419,7 @@ class KlipperVirtualSDPlugin(
                 pass
             raise
 
-        relative = os.path.join(
-            os.path.dirname(path), os.path.basename(target)
-        ).replace(os.sep, "/")
+        relative = os.path.basename(target)
         self._staged_files[relative] = path
         self._logger.info(
             "Prepared virtual-SD copy %s for %s (unicode=%s, filtered=%s)",
