@@ -39,6 +39,32 @@ This plugin bridges the two worlds:
 - Tested with SpoolManager, PrintJobHistory and Dashboard.
 - Optional automatic MCU recovery after OctoPrint reconnects.
 
+## OctoPrint 2.x compatibility candidate
+
+The `fix/octoprint-2-v0.9.1` branch contains an **untested 0.9.1rc1 candidate** for OctoPrint 2.0.x.
+It is not a stable release. Do not deploy it while a print is running.
+
+For a controlled test, install the branch through OctoPrint's Plugin Manager using:
+
+```text
+https://github.com/aleph00/OctoPrint-KlipperVirtualSD/archive/refs/heads/fix/octoprint-2-v0.9.1.zip
+```
+
+Restart OctoPrint, verify the plugin loads, and test with a short, low-risk print while present.
+Test the normal web UI, the API client, non-ASCII names, Dashboard markers, cancel and progress.
+In OctoPrint 2.x, the printer-local virtual SD path is represented as `printer`
+(not `sdcard`). The plugin redirects storage lookups to OctoPrint's local uploads.
+
+When needed, the plugin creates temporary ASCII-named `.gcode` copies in the
+uploads root, because OctoPrint's serial M23 path may corrupt Unicode names and
+Dashboard's injected M117 layer indicators bypass serial G-code filters.
+Copies are deleted on normal print completion, failure or cancellation.
+Files left by a crash may need manual cleanup, after verifying no print is active.
+
+**Known limitation:** a print started directly from the Kossel LCD is not yet
+fully synchronized with OctoPrint's internal job state (issue #3). This requires
+additional hardware validation; it is not silently treated as fixed.
+
 ## Requirements
 
 - Klipper with `[virtual_sdcard]`.

@@ -3,7 +3,7 @@ $(function () {
         !OctoPrint.files._klipperVirtualSdOriginalGet) {
         OctoPrint.files._klipperVirtualSdOriginalGet = OctoPrint.files.get;
         OctoPrint.files.get = function(location, path, opts) {
-            if (location === "sdcard") location = "local";
+            if (location === "sdcard" || location === "printer") location = "local";
             return OctoPrint.files._klipperVirtualSdOriginalGet.call(
                 OctoPrint.files, location, path, opts
             );

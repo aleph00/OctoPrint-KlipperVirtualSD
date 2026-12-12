@@ -1,0 +1,21 @@
+name: Plugin regression tests
+on:
+  push:
+    branches: [main, fix/octoprint-2-v0.9.1]
+  pull_request:
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ['3.10', '3.12']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Validate Python syntax
+        run: python -m compileall -q octoprint_klippervirtualsd tests
+      - name: Run offline regression tests
+        run: python -m unittest discover -s tests -v

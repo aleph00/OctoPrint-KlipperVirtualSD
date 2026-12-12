@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.9.1rc1 — proposed compatibility update (not yet printer-tested)
+
+- Adapt legacy firmware-SD jobs to OctoPrint 2.x's `printer` storage / `PrintJob` interface.
+- Route API clients selecting local jobs through Klipper virtual SD (issue #2).
+- Stage an ASCII-named copy for Unicode file paths to avoid serial M23 corruption (issue #1).
+- Strip *only* Dashboard's `M117 DASHBOARD_LAYER_INDICATOR` markers from staged copies, leaving original uploads unchanged (issue #4).
+- Enable template autoescaping and authenticated Simple API requests.
+- Add offline mock-based regression tests.
+- **Not resolved:** synchronization of jobs initiated from the LCD into OctoPrint's internal printer state (issue #3). Avoid spoofing job state before machine testing.
+- **Not validated on the Kossel yet.** The branch is a release candidate, not a tagged release.
+
 ## 0.9.0 — 2026-09-25
 
 - Add optional automatic MCU recovery after an OctoPrint serial connection.

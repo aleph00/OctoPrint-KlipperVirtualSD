@@ -1,7 +1,9 @@
 import copy
 import json
 import os
+import re
 import socket
+import tempfile
 import threading
 import time
 
@@ -21,11 +23,13 @@ class KlipperVirtualSDPlugin(
     def on_after_startup(self):
         self._recovery_lock = threading.Lock()
         self._recovery_running = False
+        self._staged_files = {}
         self._install_storage_alias()
+        self._install_job_alias()
         self._install_current_job_alias()
         self._install_current_data_alias()
         self._logger.info(
-            "KlipperVirtualSD 0.9.0 ready "
+            "KlipperVirtualSD 0.9.1rc1 ready "
             "(automatic MCU recovery=%s, socket=%s)",
             self._settings.get_boolean(["auto_mcu_recovery"]),
             self._settings.get(["klippy_socket"]),
@@ -34,6 +38,7 @@ class KlipperVirtualSDPlugin(
     def on_shutdown(self):
         self._remove_current_data_alias()
         self._remove_current_job_alias()
+        self._remove_job_alias()
         self._remove_storage_alias()
 
     # ----------------------------------------------------------------------
@@ -43,7 +48,11 @@ class KlipperVirtualSDPlugin(
         return dict(
             auto_mcu_recovery=True,
             klippy_socket="/run/klipper/klippy.sock",
+            filter_dashboard_markers=True,
         )
+
+    def is_template_autoescaped(self):
+        return True
 
     def get_template_configs(self):
         return [
@@ -58,6 +67,8 @@ class KlipperVirtualSDPlugin(
     # Automatic MCU recovery through Klipper's official API socket
     # ----------------------------------------------------------------------
     def on_event(self, event, payload):
+        if event in ("PrintDone", "PrintFailed", "PrintCancelled"):
+            self._cleanup_staged_files()
         if event != "Connected":
             return
         if not self._settings.get_boolean(["auto_mcu_recovery"]):
@@ -91,7 +102,7 @@ class KlipperVirtualSDPlugin(
                 params={
                     "client_info": {
                         "name": "OctoPrint-KlipperVirtualSD",
-                        "version": "0.9.0",
+                        "version": "0.9.1rc1",
                     }
                 },
                 timeout=2.0,
@@ -267,16 +278,13 @@ class KlipperVirtualSDPlugin(
         fm._klippervirtualsd_original_storage = original
 
         def aliased_storage(location):
-            if location == "sdcard":
-                self._logger.debug(
-                    "Aliasing FileManager storage sdcard -> local"
-                )
+            if location in ("sdcard", "printer"):
                 location = "local"
             return original(location)
 
         fm._storage = aliased_storage
         self._logger.info(
-            "Installed generic FileManager storage alias: sdcard -> local"
+            "Installed FileManager storage alias: sdcard/printer -> local"
         )
 
     def _remove_storage_alias(self):
@@ -293,6 +301,144 @@ class KlipperVirtualSDPlugin(
                 delattr(fm, "_klippervirtualsd_original_storage")
             except Exception:
                 pass
+
+
+    # ----------------------------------------------------------------------
+    # OctoPrint 2.x job support (and legacy OctoPrint 1.x compatibility)
+    # ----------------------------------------------------------------------
+    def _install_job_alias(self):
+        fm = self._file_manager
+        printer = self._printer
+        if not hasattr(fm, "create_job") or not hasattr(printer, "set_job"):
+            self._logger.info("Legacy OctoPrint: using SD select_file adapter")
+            return
+        if not hasattr(fm, "_klippervirtualsd_original_create_job"):
+            original_create = fm.create_job
+            fm._klippervirtualsd_original_create_job = original_create
+
+            def create_job(location, path, *args, **kwargs):
+                if location not in ("sdcard", "printer"):
+                    return original_create(location, path, *args, **kwargs)
+                source = self._staged_files.get(path, path)
+                job = original_create("local", source, *args, **kwargs)
+                selected_path = self._prepare_virtual_file(source)
+                job.storage = "printer"
+                job.path = selected_path
+                # Retain source analysis, duration, filament, date and display.
+                return job
+
+            fm.create_job = create_job
+
+        if not hasattr(printer, "_klippervirtualsd_original_set_job"):
+            original_set_job = printer.set_job
+            printer._klippervirtualsd_original_set_job = original_set_job
+
+            def set_job(job, *args, **kwargs):
+                # REST API clients generally select LOCAL jobs without using
+                # the web UI's onBeforePrintStart hook (e.g. PrintDroid).
+                # Convert these at the printer boundary, not just in JS.
+                if job is not None and getattr(job, "storage", None) == "local":
+                    source = job.path
+                    job = job.model_copy(deep=True) if hasattr(
+                        job, "model_copy"
+                    ) else copy.deepcopy(job)
+                    job.path = self._prepare_virtual_file(source)
+                    job.storage = "printer"
+                return original_set_job(job, *args, **kwargs)
+
+            printer.set_job = set_job
+        self._logger.info("Installed OctoPrint job compatibility adapters")
+
+    def _remove_job_alias(self):
+        fm = self._file_manager
+        printer = self._printer
+        orig = getattr(fm, "_klippervirtualsd_original_create_job", None)
+        if orig is not None:
+            fm.create_job = orig
+            delattr(fm, "_klippervirtualsd_original_create_job")
+        orig = getattr(printer, "_klippervirtualsd_original_set_job", None)
+        if orig is not None:
+            printer.set_job = orig
+            delattr(printer, "_klippervirtualsd_original_set_job")
+
+    @staticmethod
+    def _is_dashboard_layer_marker(line):
+        return bool(re.match(
+            rb"^\s*M117\s+DASHBOARD_LAYER_INDICATOR(?:\s|$)",
+            line, flags=re.IGNORECASE
+        ))
+
+    def _prepare_virtual_file(self, path):
+        """
+        Use an ASCII-named temporary *copy* only when needed: Klipper M23
+        through OctoPrint's serial connection mangles non-ASCII names;
+        Dashboard's injected M117 markers must be stripped from virtual SD.
+        The source file is never edited.
+        """
+        if path in self._staged_files:
+            return path
+
+        source = self._file_manager.path_on_disk("local", path)
+        if not os.path.isfile(source):
+            raise ValueError("Source G-code not found: %s" % path)
+
+        nonascii = not path.isascii()
+        filter_markers = self._settings.get_boolean(
+            ["filter_dashboard_markers"]
+        )
+        needs_filter = False
+        if filter_markers:
+            with open(source, "rb") as stream:
+                needs_filter = any(
+                    self._is_dashboard_layer_marker(line) for line in stream
+                )
+        if not nonascii and not needs_filter:
+            return path
+
+        # Write within the original folder, which is already shared with
+        # Klipper's virtual_sdcard. ASCII basename avoids serial encoding.
+        # Stage at the uploads root, never inside a Unicode-named subfolder.
+        # The *entire* path sent through serial M23 must be ASCII-safe.
+        uploads_root = self._file_manager.path_on_disk("local", "")
+        fd, target = tempfile.mkstemp(
+            prefix=".klippervirtualsd-", suffix=".gcode",
+            dir=uploads_root,
+        )
+        try:
+            with os.fdopen(fd, "wb") as dst, open(source, "rb") as src:
+                for line in src:
+                    if filter_markers and self._is_dashboard_layer_marker(line):
+                        continue
+                    dst.write(line)
+            # mkstemp uses 0600; Klipper may run under a different user.
+            os.chmod(target, 0o644)
+        except Exception:
+            try:
+                os.unlink(target)
+            except OSError:
+                pass
+            raise
+
+        relative = os.path.basename(target)
+        self._staged_files[relative] = path
+        self._logger.info(
+            "Prepared virtual-SD copy %s for %s (unicode=%s, filtered=%s)",
+            relative, path, nonascii, needs_filter,
+        )
+        return relative
+
+    def _cleanup_staged_files(self):
+        # Called only after OctoPrint declares the job finished/cancelled.
+        for staged in list(self._staged_files):
+            try:
+                target = self._file_manager.path_on_disk("local", staged)
+                if os.path.basename(target).startswith(".klippervirtualsd-"):
+                    os.unlink(target)
+                del self._staged_files[staged]
+            except FileNotFoundError:
+                self._staged_files.pop(staged, None)
+            except Exception:
+                self._logger.exception("Could not remove staging file %s", staged)
 
     # ----------------------------------------------------------------------
     # Current-job metadata compatibility layer
@@ -346,12 +492,13 @@ class KlipperVirtualSDPlugin(
         if not isinstance(file_info, dict):
             return job
 
-        if file_info.get("origin") != "sdcard":
+        if file_info.get("origin") not in ("sdcard", "printer"):
             return job
 
         path = file_info.get("path") or file_info.get("name")
         if not path:
             return job
+        path = self._staged_files.get(path, path)
 
         try:
             metadata = self._file_manager.get_metadata("local", path)
@@ -368,6 +515,10 @@ class KlipperVirtualSDPlugin(
 
         result = copy.deepcopy(job)
         result_file = result.setdefault("file", {})
+        if path != file_info.get("path"):
+            result_file["path"] = path
+            result_file["name"] = os.path.basename(path)
+            result_file["display"] = os.path.basename(path)
         analysis = metadata.get("analysis")
         if not isinstance(analysis, dict):
             analysis = {}
@@ -479,6 +630,9 @@ class KlipperVirtualSDPlugin(
     def get_api_commands(self):
         return {"print": ["path"]}
 
+    def is_api_protected(self):
+        return True
+
     def on_api_command(self, command, data):
         if command != "print":
             return flask.make_response("Unknown command", 400)
@@ -556,7 +710,7 @@ class KlipperVirtualSDPlugin(
 
 
 __plugin_name__ = "Klipper Virtual SD Print"
-__plugin_version__ = "0.9.0"
+__plugin_version__ = "0.9.1rc1"
 __plugin_pythoncompat__ = ">=3.7,<4"
 
 
