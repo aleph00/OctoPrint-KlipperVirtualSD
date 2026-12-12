@@ -364,7 +364,7 @@ class KlipperVirtualSDPlugin(
     @staticmethod
     def _is_dashboard_layer_marker(line):
         return bool(re.match(
-            rb"^\\s*M117\\s+DASHBOARD_LAYER_INDICATOR(?:\\s|$)",
+            rb"^\s*M117\s+DASHBOARD_LAYER_INDICATOR(?:\s|$)",
             line, flags=re.IGNORECASE
         ))
 
