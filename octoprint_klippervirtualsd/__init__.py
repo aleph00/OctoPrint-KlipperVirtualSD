@@ -51,6 +51,9 @@ class KlipperVirtualSDPlugin(
             filter_dashboard_markers=True,
         )
 
+    def is_template_autoescaped(self):
+        return True
+
     def get_template_configs(self):
         return [
             dict(
